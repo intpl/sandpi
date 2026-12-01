@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# sandpi - run the Pi coding agent in a Podman sandbox.
+#
+# Usage: sandpi [--sandpi-build] [--sandpi-throwaway] [pi args...]
+#
+#   --sandpi-build      Build the image (localhost/sandpi) from the Containerfile
+#                       next to this script instead of running it.
+#   --sandpi-throwaway  Overlay the current directory (:O) and add --no-session,
+#                       so nothing reaches the host workspace or session store.
+#
+# Only a few popular provider keys are passed through. Anything saved with
+# /login lives in pi-agent/auth.json and needs no variables at all.
+# Everything else goes to Pi. Pi runs as root inside the container but only
+# sees the current workspace, the pi-agent directory under SANDPI_HOME
+# (~/.sandpi/pi-agent by default), and (read-only) ~/.agents.
+set -euo pipefail
+
+IMAGE=localhost/sandpi
+SANDPI_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
+CONTAINERFILE="$SANDPI_DIR/Containerfile"
+# Where Pi keeps auth, sessions, and settings. Defaults to ~/.sandpi so the
+# repository and its mutable state can live in one hidden directory.
+SANDPI_HOME=${SANDPI_HOME:-$HOME/.sandpi}
+AGENT_DIR="$SANDPI_HOME/pi-agent"
+
+die() {
+    printf 'sandpi: %s\n' "$*" >&2
+    exit 1
+}
+
+pick_runtime() {
+    local runtimes
+    if runtimes=$(podman info --format '{{json .Host.OCIRuntimes}}' 2>/dev/null) \
+        && [[ $runtimes == *'"krun"'* ]]; then
+        printf 'krun\n'
+    fi
+}
+
+throwaway=0
+build=0
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --sandpi-throwaway) throwaway=1 ;;
+        --sandpi-build) build=1 ;;
+        *) args+=("$arg") ;;
+    esac
+done
+
+if (( build )); then
+    command -v podman >/dev/null 2>&1 || die "podman not found in PATH"
+    [[ -f $CONTAINERFILE ]] || die "Containerfile not found: $CONTAINERFILE"
+    # PI_REFRESH busts the cached npm layer so @latest really is latest.
+    exec podman build --build-arg "PI_REFRESH=$(date +%s)" \
+        -t "$IMAGE" -f "$CONTAINERFILE" "$SANDPI_DIR"
+fi
+
+command -v podman >/dev/null 2>&1 || die "podman not found in PATH"
+podman image exists "$IMAGE" >/dev/null 2>&1 \
+    || die "image $IMAGE not found; build it with: sandpi --sandpi-build"
+
+runtime=$(pick_runtime)
+
+WS_REAL=$(realpath -m -- "$(pwd -P)")
+mkdir -p -m 700 -- "$AGENT_DIR" 2>/dev/null || die "cannot create Pi agent dir: $AGENT_DIR"
+AGENT_REAL=$(realpath -m -- "$AGENT_DIR")
+
+# A throwaway overlay must not contain the shared Pi agent dir: that would
+# change the overlay's lowerdir while it is mounted.
+if (( throwaway )); then
+    if [[ $AGENT_REAL == "$WS_REAL" || $AGENT_REAL == "${WS_REAL%/}/"* ]]; then
+        die "--sandpi-throwaway would overlay the Pi agent dir $AGENT_REAL because it is inside $WS_REAL. Run from another directory."
+    fi
+    args=(--no-session "${args[@]}")
+    wsmount="$WS_REAL:$WS_REAL:O"
+else
+    wsmount="$WS_REAL:$WS_REAL"
+fi
+
+run_args=(
+    --rm
+    --init
+    --pull=never
+    --cpus=2
+    --memory=4g
+    --cap-drop=all
+    --security-opt no-new-privileges
+    -v "$wsmount"
+    -w "$WS_REAL"
+    -v "$AGENT_REAL:/root/.pi/agent"
+    -e PI_CODING_AGENT_DIR=/root/.pi/agent
+)
+
+if [[ -n $runtime ]]; then
+    run_args+=(--runtime="$runtime")
+fi
+
+# User-level skills from the host, read-only.
+if [[ -d $HOME/.agents ]]; then
+    run_args+=(-v "$(realpath -m -- "$HOME/.agents"):/root/.agents:ro")
+fi
+
+# The popular providers, plus proxies. OPENCODE_API_KEY covers OpenCode Zen
+# and Go. Host variables that are not set are simply not set in the container.
+# For any other provider, sign in with /login instead of using a variable.
+PASSTHROUGH_ENV=(
+    ANTHROPIC_API_KEY ANTHROPIC_OAUTH_TOKEN
+    OPENAI_API_KEY OPENROUTER_API_KEY OPENCODE_API_KEY
+    ZAI_API_KEY DEEPSEEK_API_KEY GEMINI_API_KEY XAI_API_KEY
+    HTTP_PROXY HTTPS_PROXY NO_PROXY
+    TERM TZ
+)
+for var in "${PASSTHROUGH_ENV[@]}"; do
+    run_args+=(-e "$var")
+done
+
+# Keep the TUI working when attached to a terminal, but allow -p and pipes.
+if [[ -t 0 && -t 1 ]]; then
+    run_args+=(-it)
+else
+    run_args+=(-i)
+fi
+
+exec podman run "${run_args[@]}" "$IMAGE" pi "${args[@]}"
