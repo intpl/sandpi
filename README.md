@@ -1,5 +1,7 @@
 # sandpi
 
+Motivation and blogpost here: [https://gladecki.pl/technical/sandpi/](https://gladecki.pl/technical/sandpi/)
+
 Run the [Pi](https://github.com/earendil-works/pi) coding agent in a Podman
 sandbox that lives for one session, so it can edit a repo without reaching the
 rest of the machine.
