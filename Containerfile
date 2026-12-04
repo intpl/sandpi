@@ -23,8 +23,7 @@ RUN git config --system user.name "sandpi" \
 RUN chmod 700 /root
 
 # Always install the latest Pi release. PI_REFRESH changes on every
-# `sandpi --build`, so the cached npm layer cannot keep an old release.
-# Pin a version with: sandpi --build with SANDPI_PI_VERSION=1.2.3.
+# `sandpi --sandpi-build`, so the cached npm layer cannot keep an old release.
 ARG PI_VERSION=latest
 ARG PI_REFRESH=0
 RUN echo "Refreshing Pi (${PI_REFRESH})" \
